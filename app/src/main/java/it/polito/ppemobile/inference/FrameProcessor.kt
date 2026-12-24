@@ -2,12 +2,19 @@ package it.polito.ppemobile.inference
 
 import android.content.Context
 import androidx.camera.core.ImageProxy
+import android.os.SystemClock
+import it.polito.ppemobile.domain.FrameTimingRecorder
+import it.polito.ppemobile.domain.QualityFeatureExtractor
 import it.polito.ppemobile.models.BoundingBox
 import it.polito.ppemobile.models.DetectionResult
 import it.polito.ppemobile.models.InferenceDiagnostics
 import it.polito.ppemobile.models.PPEDetection
 import it.polito.ppemobile.models.PersonDetection
+import it.polito.ppemobile.models.PostNmsDetection
+import it.polito.ppemobile.models.TimingMark
 import it.polito.ppemobile.models.enums.CVModel
+import it.polito.ppemobile.models.enums.LocalAcceleration
+import it.polito.ppemobile.models.enums.LocalQuantization
 import it.polito.ppemobile.models.enums.PPEType
 import java.io.Closeable
 import kotlin.math.max
@@ -18,19 +25,41 @@ class FrameProcessor(context: Context) : Closeable {
 
     private val applicationContext = context.applicationContext
     private val detectorLock = Any()
-    private val detectors = mutableMapOf<Pair<CVModel, it.polito.ppemobile.models.enums.LocalAcceleration>, YoloDetector>()
-    @Volatile private var acceleration = it.polito.ppemobile.models.enums.LocalAcceleration.CPU
+    private val detectors = mutableMapOf<Triple<CVModel, LocalAcceleration, LocalQuantization>, YoloDetector>()
+    @Volatile private var acceleration = LocalAcceleration.CPU
+    @Volatile private var quantization = LocalQuantization.FP32
 
     @Volatile
     private var activeModel: CVModel = CVModel.YOLO26N_V2
 
-    fun selectModel(model: CVModel, acceleration: it.polito.ppemobile.models.enums.LocalAcceleration = this.acceleration) = synchronized(detectorLock) {
-        LocalModelCatalog.require(model)
-        if (model != activeModel || acceleration != this.acceleration) {
+    fun selectModel(
+        model: CVModel,
+        acceleration: LocalAcceleration = this.acceleration,
+        quantization: LocalQuantization = this.quantization
+    ) = synchronized(detectorLock) {
+        val definition = LocalModelCatalog.require(model)
+        require(quantization != LocalQuantization.FP16_GPU ||
+            (acceleration == LocalAcceleration.GPU && definition.precisionLabel == "FP32")) {
+            "FP16 GPU requires an FP32 model and explicit GPU acceleration."
+        }
+        if (quantization == LocalQuantization.W8A32_DYNAMIC) {
+            require(if (acceleration == LocalAcceleration.CPU)
+                LocalModelCatalog.isW8a32PerChannel(model)
+                else LocalModelCatalog.isW8a32PerTensor(model)) {
+                "W8A32 artifact does not match the selected accelerator."
+            }
+        } else {
+            require(!LocalModelCatalog.isW8a32PerChannel(model) &&
+                !LocalModelCatalog.isW8a32PerTensor(model)) {
+                "A W8A32 artifact requires W8A32 quantization."
+            }
+        }
+        if (model != activeModel || acceleration != this.acceleration || quantization != this.quantization) {
             detectors.values.forEach { it.close() }
             detectors.clear()
         }
         this.acceleration = acceleration
+        this.quantization = quantization
         activeModel = model
     }
 
@@ -43,16 +72,40 @@ class FrameProcessor(context: Context) : Closeable {
 
     fun processFrame(
         imageProxy: ImageProxy,
-        selectedPPEs: Set<PPEType> = SUPPORTED_PPE_TYPES
+        selectedPPEs: Set<PPEType> = SUPPORTED_PPE_TYPES,
+        timing: FrameTimingRecorder? = null
     ): DetectionResult {
         val selectedModel = activeModel
         val modelDefinition = LocalModelCatalog.require(selectedModel)
         val detector = detectorFor(selectedModel)
-        val modelResult = detector.detect(imageProxy)
-        val people = modelResult.detections
+        timing?.mark(TimingMark.LOCAL_DISPATCH_START)
+        val modelResult = detector.detect(imageProxy, timing)
+        val geometry = QualityFeatureExtractor.squareGeometry(modelResult.frameWidth,
+            modelResult.frameHeight, modelDefinition.inputSize, "LOCAL_EXACT")
+        val allPeople = modelResult.detections.filter { it.classId == PERSON_CLASS_ID }
+            .sortedByDescending { it.confidence }
+        val rawDetections = modelResult.detections.mapIndexed { index, detection ->
+            val personIndex = if (detection.classId == PERSON_CLASS_ID)
+                allPeople.indexOf(detection) else findOwner(detection.box, allPeople)
+            val box = detection.box.toBoundingBox()
+            PostNmsDetection(
+                detectionId = if (detection.classId == PERSON_CLASS_ID) "person_$personIndex" else "det_$index",
+                className = modelDefinition.classNames[detection.classId],
+                confidence = detection.confidence,
+                boxNormalized = box,
+                boxModelPixels = QualityFeatureExtractor.modelBox(box,
+                    modelResult.frameWidth, modelResult.frameHeight, geometry),
+                associatedPersonId = personIndex.takeIf { it >= 0 }?.let { "person_$it" }
+            )
+        }
+        val visibleDetections = modelResult.detections.filter { detection ->
+            detection.classId == PERSON_CLASS_ID ||
+                modelDefinition.ppeTypesByClassId[detection.classId]?.let { it in selectedPPEs } == true
+        }
+        val people = visibleDetections
             .filter { it.classId == PERSON_CLASS_ID }
             .sortedByDescending { it.confidence }
-        val ppeDetections = modelResult.detections
+        val ppeDetections = visibleDetections
             .filter { it.classId != PERSON_CLASS_ID }
             .mapNotNull { detection ->
                 val ppeType = modelDefinition.ppeTypesByClassId[detection.classId]
@@ -82,18 +135,30 @@ class FrameProcessor(context: Context) : Closeable {
             )
         }
 
+        timing?.mark(TimingMark.LOCAL_ASSOCIATION_END, SystemClock.elapsedRealtimeNanos())
         return DetectionResult(
             localExecution = detector.executionInfo,
             persons = personDetections,
             frameWidth = modelResult.frameWidth,
             frameHeight = modelResult.frameHeight,
             inferenceDiagnostics = InferenceDiagnostics(
-                maxConfidenceByClass = modelDefinition.classNames.mapIndexed { index, className ->
+                maxConfidenceByClass = visibleDetections.groupBy { detection ->
+                    modelDefinition.classNames[detection.classId]
+                }.mapValues { (_, detections) -> detections.maxOf { it.confidence } },
+                candidatesAboveThreshold = modelResult.candidatesAboveThreshold,
+                detectionsAfterNms = visibleDetections.size,
+                maxRawScoreByClass = modelDefinition.classNames.mapIndexed { index, className ->
                     className to modelResult.maxConfidenceByClass[index]
                 }.toMap(),
-                candidatesAboveThreshold = modelResult.candidatesAboveThreshold,
-                detectionsAfterNms = modelResult.detections.size
-            )
+                confidenceThreshold = modelResult.confidenceThreshold,
+                iouThreshold = modelResult.iouThreshold,
+                maxDetections = modelResult.maxDetections,
+                outputLimitReached = modelResult.postNmsUncappedCount > modelResult.maxDetections,
+                postNmsUncappedCount = modelResult.postNmsUncappedCount
+            ),
+            postNmsDetections = rawDetections,
+            postNmsComplete = modelResult.postNmsUncappedCount <= modelResult.maxDetections,
+            modelInputGeometry = geometry
         )
     }
 
@@ -103,11 +168,12 @@ class FrameProcessor(context: Context) : Closeable {
     }
 
     private fun detectorFor(model: CVModel): YoloDetector = synchronized(detectorLock) {
-        detectors.getOrPut(model to acceleration) {
+        detectors.getOrPut(Triple(model, acceleration, quantization)) {
             YoloDetector(
                 context = applicationContext,
                 modelDefinition = LocalModelCatalog.require(model),
-                acceleration = acceleration
+                acceleration = acceleration,
+                quantization = quantization
             )
         }
     }

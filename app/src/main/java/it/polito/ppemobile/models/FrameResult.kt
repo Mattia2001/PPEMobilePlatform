@@ -9,9 +9,25 @@ data class FrameResult(
     val displayTime: Long?,
     val imageReference: String?,
     val processingSegment: ProcessingSegment,
-    val detectionResult: DetectionResult,
+    val detectionResult: DetectionResult?,
     val complexity: Float?,
     val inOrder: Boolean,
     val metricsSnapshot: MetricsSnapshot,
-    val remoteInference: RemoteInferenceMetrics? = null
+    val remoteInference: RemoteInferenceMetrics? = null,
+    val outcome: FrameOutcome = FrameOutcome.SUCCESS,
+    val failure: FrameFailure? = null,
+    val attemptDurationMs: Long? = null,
+    val attemptCompletedTimestampMs: Long? = null,
+    val timingTrace: FrameTimingTrace? = null,
+    val decisionContext: DecisionContext? = null
+)
+
+enum class FrameOutcome { SUCCESS, ERROR, TIMEOUT, CANCELLED }
+
+data class FrameFailure(
+    val stage: String,
+    val code: String,
+    val message: String,
+    val exceptionType: String? = null,
+    val httpStatus: Int? = null
 )

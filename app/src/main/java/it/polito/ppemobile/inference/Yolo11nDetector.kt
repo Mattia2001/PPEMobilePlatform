@@ -2,13 +2,10 @@ package it.polito.ppemobile.inference
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.RectF
 import android.util.Log
 import androidx.camera.core.ImageProxy
+import it.polito.ppemobile.domain.FrameTimingRecorder
+import it.polito.ppemobile.models.TimingMark
 import org.tensorflow.lite.InterpreterApi
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.BuiltinNpuAcceleratorProvider
@@ -17,6 +14,8 @@ import com.google.ai.edge.litert.Environment
 import com.google.ai.edge.litert.TensorBuffer
 import it.polito.ppemobile.models.LocalExecutionInfo
 import it.polito.ppemobile.models.enums.LocalAcceleration
+import it.polito.ppemobile.models.enums.LocalQuantization
+import it.polito.ppemobile.R
 import android.os.SystemClock
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -26,7 +25,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 internal data class ModelBox(
     val x1: Float,
@@ -52,7 +50,11 @@ internal data class ModelFrameResult(
     val frameWidth: Int,
     val frameHeight: Int,
     val maxConfidenceByClass: FloatArray,
-    val candidatesAboveThreshold: Int
+    val candidatesAboveThreshold: Int,
+    val confidenceThreshold: Float,
+    val iouThreshold: Float,
+    val maxDetections: Int,
+    val postNmsUncappedCount: Int
 )
 
 /** Runs one compatible exported YOLO LiteRT artifact and returns class-aware NMS results. */
@@ -61,7 +63,8 @@ internal class YoloDetector(
     private val modelDefinition: LocalModelDefinition,
     private val confidenceThreshold: Float = DEFAULT_CONFIDENCE_THRESHOLD,
     private val iouThreshold: Float = DEFAULT_IOU_THRESHOLD,
-    private val acceleration: LocalAcceleration = LocalAcceleration.CPU
+    private val acceleration: LocalAcceleration = LocalAcceleration.CPU,
+    private val quantization: LocalQuantization = LocalQuantization.FP32
 ) : Closeable {
 
     // GPU creation, invocation and destruction must remain on the same thread.
@@ -86,6 +89,7 @@ internal class YoloDetector(
         Array(outputChannels) { FloatArray(outputCandidates) }
     }
     private val pixels = IntArray(inputSize * inputSize)
+    private val tensorStaging = FloatArray(inputFloatCount)
 
     fun warmUp() = onWorker {
         ensureRuntime()
@@ -95,30 +99,65 @@ internal class YoloDetector(
         runModel()
     }
 
-    fun detect(imageProxy: ImageProxy): ModelFrameResult = onWorker {
+    fun detect(imageProxy: ImageProxy, timing: FrameTimingRecorder? = null): ModelFrameResult = onWorker {
         ensureRuntime()
+        timing?.mark(TimingMark.LOCAL_PREPROCESS_START)
         val rawBitmap = imageProxy.toBitmap()
-        val orientedBitmap = rotateBitmap(rawBitmap, imageProxy.imageInfo.rotationDegrees)
-        if (orientedBitmap !== rawBitmap) rawBitmap.recycle()
-
-        val frameWidth = orientedBitmap.width
-        val frameHeight = orientedBitmap.height
-        val letterbox = createLetterbox(orientedBitmap)
-
+        timing?.mark(TimingMark.LOCAL_BITMAP_READY)
         try {
-            fillInputBuffer(letterbox.bitmap)
+            val rotation = normalizedRightAngle(imageProxy.imageInfo.rotationDegrees)
+            val frameWidth = if (rotation % 180 == 0) rawBitmap.width else rawBitmap.height
+            val frameHeight = if (rotation % 180 == 0) rawBitmap.height else rawBitmap.width
+            timing?.mark(TimingMark.LOCAL_ROTATION_END)
+            val letterbox = createOrientedLetterbox(rawBitmap, inputSize, rotation)
+            timing?.mark(TimingMark.LOCAL_LETTERBOX_END)
+            try {
+                letterbox.bitmap.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+                timing?.mark(TimingMark.LOCAL_PIXEL_READ_END)
+                writeRgbNchw(pixels, inputBuffer, tensorStaging)
+                timing?.mark(TimingMark.LOCAL_PREPROCESS_END)
+                timing?.mark(TimingMark.LOCAL_INVOKE_START)
+                runModel()
+                timing?.mark(TimingMark.LOCAL_INVOKE_END)
+                val decoded = decodeOutput(letterbox, frameWidth, frameHeight)
+                val (nms, uncappedCount) = nonMaximumSuppression(decoded.detections)
+                timing?.mark(TimingMark.LOCAL_POSTPROCESS_END)
+                ModelFrameResult(
+                    detections = nms,
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    maxConfidenceByClass = decoded.maxConfidenceByClass,
+                    candidatesAboveThreshold = decoded.detections.size,
+                    confidenceThreshold = confidenceThreshold,
+                    iouThreshold = iouThreshold,
+                    maxDetections = MAX_DETECTIONS,
+                    postNmsUncappedCount = uncappedCount
+                )
+            } finally {
+                letterbox.bitmap.recycle()
+            }
+        } finally {
+            rawBitmap.recycle()
+        }
+    }
+
+    /** Replay an already upright video frame through the deployed LiteRT path. Caller owns bitmap. */
+    fun detectBitmap(bitmap: Bitmap): ModelFrameResult = onWorker {
+        ensureRuntime()
+        val frameWidth = bitmap.width
+        val frameHeight = bitmap.height
+        val letterbox = createOrientedLetterbox(bitmap, inputSize, 0)
+        try {
+            letterbox.bitmap.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+            writeRgbNchw(pixels, inputBuffer, tensorStaging)
             runModel()
             val decoded = decodeOutput(letterbox, frameWidth, frameHeight)
-            ModelFrameResult(
-                detections = nonMaximumSuppression(decoded.detections),
-                frameWidth = frameWidth,
-                frameHeight = frameHeight,
-                maxConfidenceByClass = decoded.maxConfidenceByClass,
-                candidatesAboveThreshold = decoded.detections.size
-            )
+            val (nms, uncappedCount) = nonMaximumSuppression(decoded.detections)
+            ModelFrameResult(nms, frameWidth, frameHeight, decoded.maxConfidenceByClass,
+                decoded.detections.size, confidenceThreshold, iouThreshold,
+                MAX_DETECTIONS, uncappedCount)
         } finally {
             letterbox.bitmap.recycle()
-            orientedBitmap.recycle()
         }
     }
 
@@ -156,7 +195,15 @@ internal class YoloDetector(
         if (executionInfo != null) return
         val hardware = LocalHardware.inspect(context)
         val failures = mutableListOf<String>()
-        for (candidate in acceleration.candidates()) {
+        // An FP16 experiment must fail rather than silently turn into a CPU measurement.
+        val w8a32PerTensor = LocalModelCatalog.isW8a32PerTensor(modelDefinition.model)
+        val candidates = when {
+            quantization == LocalQuantization.FP16_GPU -> listOf("GPU")
+            w8a32PerTensor -> acceleration.candidates().filterNot { it == "CPU" }
+            else -> acceleration.candidates()
+        }
+        check(candidates.isNotEmpty()) { "W8A32 per-tensor cannot execute on CPU" }
+        for (candidate in candidates) {
             val start = SystemClock.elapsedRealtimeNanos()
             try {
                 inputBuffer.clear()
@@ -169,6 +216,15 @@ internal class YoloDetector(
                         "$candidate unavailable in installed LiteRT runtime (vendor libraries/driver may be missing)"
                     }
                     val options = CompiledModel.Options(Accelerator.valueOf(candidate))
+                    if (candidate == "GPU" && modelDefinition.precisionLabel == "FP32") {
+                        options.gpuOptions = CompiledModel.GpuOptions(
+                            precision = if (quantization == LocalQuantization.FP16_GPU) {
+                                CompiledModel.GpuOptions.Precision.FP16
+                            } else {
+                                CompiledModel.GpuOptions.Precision.FP32
+                            }
+                        )
+                    }
                     compiled = if (candidate == "NPU") {
                         compiledEnvironment = Environment.create(
                             BuiltinNpuAcceleratorProvider(context.applicationContext)
@@ -190,11 +246,18 @@ internal class YoloDetector(
                 check(output[0].all { channel -> channel.all { it.isFinite() } }) { "Non-finite warm-up output" }
                 executionInfo = LocalExecutionInfo(
                     requested = acceleration.name, configuredBackend = candidate,
-                    runtimeApi = if (candidate == "CPU") "Interpreter 2.1.5" else "CompiledModel 2.1.5",
+                    runtimeApi = if (candidate == "CPU") "Interpreter ${context.getString(R.string.ppe_litert_version)}"
+                        else "CompiledModel ${context.getString(R.string.ppe_litert_version)}",
                     fallbackReason = failures.takeIf { it.isNotEmpty() }?.joinToString("; "),
                     warmUpMs = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0,
                     soc = hardware.soc, gpuRenderer = hardware.gpuRenderer,
                     runtimeAccelerators = hardware.runtimeAccelerators,
+                    gpuPrecisionConfigured = if (candidate == "GPU" && modelDefinition.precisionLabel == "FP32") {
+                        if (quantization == LocalQuantization.FP16_GPU) "FP16" else "FP32"
+                    } else null,
+                    modelSha256 = modelDefinition.artifactSha256,
+                    modelAssetPath = modelDefinition.assetPath,
+                    modelPrecisionLabel = modelDefinition.precisionLabel,
                     acceleratorPlacementVerified = candidate == "CPU"
                 )
                 Log.i(TAG, "Local execution: $executionInfo")
@@ -209,6 +272,7 @@ internal class YoloDetector(
                 failures += "$candidate: ${failure.message ?: failure.javaClass.simpleName}"
             }
         }
+        error("No usable ${acceleration.name} backend: ${failures.joinToString("; ")}")
     }
 
     private fun runCompiled() {
@@ -239,12 +303,19 @@ internal class YoloDetector(
     }
 
     private fun fallbackToCpu(failure: Throwable) {
+        if (quantization == LocalQuantization.FP16_GPU ||
+            LocalModelCatalog.isW8a32PerTensor(modelDefinition.model)) {
+            closeCompiled()
+            throw IllegalStateException("Accelerated inference failed; CPU fallback is disallowed for this artifact", failure)
+        }
         closeCompiled()
         inputBuffer.rewind()
         getOrCreateInterpreter().run(inputBuffer, output)
-        executionInfo = executionInfo?.copy(configuredBackend = "CPU", runtimeApi = "Interpreter 2.1.5",
+        executionInfo = executionInfo?.copy(configuredBackend = "CPU",
+            runtimeApi = "Interpreter ${context.getString(R.string.ppe_litert_version)}",
             fallbackReason = listOfNotNull(executionInfo?.fallbackReason,
-                "Invocation fallback: ${failure.message}").joinToString("; "), acceleratorPlacementVerified = true)
+                "Invocation fallback: ${failure.message}").joinToString("; "),
+            gpuPrecisionConfigured = null, acceleratorPlacementVerified = true)
         Log.w(TAG, "Accelerated inference failed; CPU fallback", failure)
     }
 
@@ -290,48 +361,6 @@ internal class YoloDetector(
 
         interpreter = created
         return created
-    }
-
-    private data class Letterbox(
-        val bitmap: Bitmap,
-        val scale: Float,
-        val paddingX: Float,
-        val paddingY: Float
-    )
-
-    private fun createLetterbox(source: Bitmap): Letterbox {
-        val scale = min(inputSize / source.width.toFloat(), inputSize / source.height.toFloat())
-        val scaledWidth = (source.width * scale).roundToInt().coerceIn(1, inputSize)
-        val scaledHeight = (source.height * scale).roundToInt().coerceIn(1, inputSize)
-        val paddingX = (inputSize - scaledWidth) / 2f
-        val paddingY = (inputSize - scaledHeight) / 2f
-
-        val destination = Bitmap.createBitmap(inputSize, inputSize, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(destination)
-        canvas.drawColor(Color.rgb(114, 114, 114))
-        canvas.drawBitmap(
-            source,
-            null,
-            RectF(
-                paddingX,
-                paddingY,
-                paddingX + scaledWidth,
-                paddingY + scaledHeight
-            ),
-            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        )
-        return Letterbox(destination, scale, paddingX, paddingY)
-    }
-
-    private fun fillInputBuffer(bitmap: Bitmap) {
-        bitmap.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
-        inputBuffer.clear()
-
-        // The exported model contract is NCHW: all R values, then G, then B.
-        for (pixel in pixels) inputBuffer.putFloat(Color.red(pixel) / 255f)
-        for (pixel in pixels) inputBuffer.putFloat(Color.green(pixel) / 255f)
-        for (pixel in pixels) inputBuffer.putFloat(Color.blue(pixel) / 255f)
-        inputBuffer.rewind()
     }
 
     private data class DecodedOutput(
@@ -403,16 +432,15 @@ internal class YoloDetector(
         )
     }
 
-    private fun nonMaximumSuppression(candidates: List<ModelDetection>): List<ModelDetection> {
+    private fun nonMaximumSuppression(candidates: List<ModelDetection>): Pair<List<ModelDetection>, Int> {
         val selected = ArrayList<ModelDetection>()
         for (candidate in candidates.sortedByDescending { it.confidence }) {
             val suppressed = selected.any { kept ->
                 kept.classId == candidate.classId && intersectionOverUnion(kept.box, candidate.box) > iouThreshold
             }
             if (!suppressed) selected += candidate
-            if (selected.size >= MAX_DETECTIONS) break
         }
-        return selected
+        return selected.take(MAX_DETECTIONS) to selected.size
     }
 
     private fun intersectionOverUnion(first: ModelBox, second: ModelBox): Float {
@@ -421,12 +449,6 @@ internal class YoloDetector(
         val intersection = intersectionWidth * intersectionHeight
         val union = first.area + second.area - intersection
         return if (union > 0f) intersection / union else 0f
-    }
-
-    private fun rotateBitmap(source: Bitmap, rotationDegrees: Int): Bitmap {
-        if (rotationDegrees % 360 == 0) return source
-        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
     private companion object {

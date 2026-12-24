@@ -1,15 +1,21 @@
 package it.polito.ppemobile.ui.components
 
 import android.os.SystemClock
+import android.util.Log
 import android.util.Size
 import android.view.ViewGroup
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.Camera
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -20,19 +26,57 @@ import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import java.util.concurrent.Executors
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import com.google.common.util.concurrent.ListenableFuture
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 @Composable
 fun CameraPreview(
     modifier: Modifier = Modifier,
     analysisResolution: String = "1080p",
     maximumAnalysisFps: Int = 30,
-    onFrameAvailable: (ImageProxy) -> Unit = {}
+    torchPulseSequence: Int = 0,
+    onAnalyzerDecision: (Boolean) -> Unit = {},
+    onFrameAvailable: (ImageProxy, Long) -> Unit = { _, _ -> }
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
+    LaunchedEffect(torchPulseSequence) {
+        if (torchPulseSequence == 0) return@LaunchedEffect
+        val camera = boundCamera ?: run {
+            Log.w("CameraPreview", "Torch cue skipped: camera not bound")
+            return@LaunchedEffect
+        }
+        if (!camera.cameraInfo.hasFlashUnit()) {
+            Log.w("CameraPreview", "Torch cue skipped: no flash unit")
+            return@LaunchedEffect
+        }
+        try {
+            camera.cameraControl.enableTorch(true).awaitCompletion()
+            // The cue is visual only; monotonic session timestamps remain authoritative.
+            delay(200)
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            Log.w("CameraPreview", "Torch cue failed", exception)
+        } finally {
+            camera.cameraControl.enableTorch(false)
+        }
+    }
 
     DisposableEffect(Unit) {
-        onDispose { cameraExecutor.shutdown() }
+        onDispose {
+            boundCamera?.cameraControl?.enableTorch(false)
+            boundCamera = null
+            cameraExecutor.shutdown()
+        }
     }
 
     AndroidView(
@@ -70,9 +114,11 @@ fun CameraPreview(
                         analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                             try {
                                 val now = SystemClock.elapsedRealtimeNanos()
-                                if (now - lastAnalyzedNanos >= minimumFrameIntervalNanos) {
+                                val passedRateGate = now - lastAnalyzedNanos >= minimumFrameIntervalNanos
+                                onAnalyzerDecision(passedRateGate)
+                                if (passedRateGate) {
                                     lastAnalyzedNanos = now
-                                    onFrameAvailable(imageProxy)
+                                    onFrameAvailable(imageProxy, now)
                                 }
                             } finally {
                                 imageProxy.close()
@@ -93,7 +139,7 @@ fun CameraPreview(
 
                 try {
                     cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
+                    boundCamera = cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         cameraSelector,
                         preview,
@@ -107,6 +153,21 @@ fun CameraPreview(
             previewView
         }
     )
+}
+
+private suspend fun ListenableFuture<Void>.awaitCompletion() {
+    suspendCancellableCoroutine<Unit> { continuation ->
+        addListener({
+            try {
+                get()
+                if (continuation.isActive) continuation.resume(Unit)
+            } catch (exception: ExecutionException) {
+                if (continuation.isActive) continuation.resumeWithException(exception.cause ?: exception)
+            } catch (exception: Exception) {
+                if (continuation.isActive) continuation.resumeWithException(exception)
+            }
+        }, Executor { command -> command.run() })
+    }
 }
 
 private fun String.toCameraSize(): Size = when (this) {

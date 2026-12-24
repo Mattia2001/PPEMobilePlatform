@@ -9,6 +9,11 @@ data class LocalExecutionInfo(
     val soc: String,
     val gpuRenderer: String,
     val runtimeAccelerators: List<String>,
-    // CompiledModel 2.1.5 does not expose per-operator placement in the Kotlin API.
+    /** Explicit LiteRT GPU precision option, or null when the GPU is not active. */
+    val gpuPrecisionConfigured: String? = null,
+    val modelSha256: String? = null,
+    val modelAssetPath: String? = null,
+    val modelPrecisionLabel: String? = null,
+    // LiteRT CompiledModel does not expose per-operator placement in the Kotlin API.
     val acceleratorPlacementVerified: Boolean = false
 )

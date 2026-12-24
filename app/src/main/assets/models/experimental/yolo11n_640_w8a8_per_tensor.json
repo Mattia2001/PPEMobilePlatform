@@ -1,0 +1,1 @@
+{"modelId":"yolo11n-v2-640-w8a8-per-tensor","precision":"W8A8 static PTQ per-tensor","inputSize":640,"sha256":"4efeeaa08287e176b651190f625218be9adfd338b0ee81a9e1d5596e819bee2c","testMap50To95":0.341280,"npuPlacement":"verified in separate LiteRT 2.2.0 diagnostic build only"}

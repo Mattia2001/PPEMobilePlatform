@@ -41,9 +41,12 @@ fun AcquisitionConfigurationCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column {
-                    Text("Model: ${configuration.cvModel.displayName()}")
+                    Text("Model: ${if (configuration.offloadingStrategy == it.polito.ppemobile.models.enums.OffloadingStrategy.ALWAYS_OFFLOAD) configuration.remoteModelId ?: "Remote model unavailable" else configuration.cvModel.displayName()}")
                     Text("Runtime: ${configuration.runtime.displayName()}")
                     Text("Strategy: ${configuration.offloadingStrategy.displayName()}")
+                    if (configuration.offloadingStrategy != it.polito.ppemobile.models.enums.OffloadingStrategy.ALWAYS_LOCAL) {
+                        Text("Lucas–Kanade: ${if (configuration.lucasKanadeEnabled) "on" else "off"}")
+                    }
                 }
 
                 Column {

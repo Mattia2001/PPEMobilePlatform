@@ -27,7 +27,9 @@ fun ConfigurationCard(configuration: AcquisitionConfig) {
                 fontWeight = FontWeight.Bold
             )
 
-            ConfigurationRow("Model", configuration.cvModel.displayName())
+            ConfigurationRow("Model", if (configuration.runtime == it.polito.ppemobile.models.enums.Runtime.REMOTE_SERVER) {
+                configuration.remoteModelId ?: "Remote model unavailable"
+            } else configuration.cvModel.displayName())
             ConfigurationRow("Strategy", configuration.offloadingStrategy.displayName())
             ConfigurationRow("Runtime", configuration.runtime.displayName())
             if (configuration.runtime == it.polito.ppemobile.models.enums.Runtime.TFLITE) {

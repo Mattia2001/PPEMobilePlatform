@@ -6,5 +6,8 @@ data class Acquisition(
     val finishTime: Long?,
     val deviceName: String,
     val configuration: AcquisitionConfig,
-    val summary: AcquisitionSummary?
+    val summary: AcquisitionSummary?,
+    val stopReason: String? = null,
+    val sessionStartElapsedNs: Long? = null,
+    val sessionStopElapsedNs: Long? = null
 )

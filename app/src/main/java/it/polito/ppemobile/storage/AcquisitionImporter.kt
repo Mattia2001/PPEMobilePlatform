@@ -20,7 +20,11 @@ data class ExportedAcquisitionInfo(
     val frameCount: Int,
     val firstFrameTimestamp: Long?,
     val lastFrameTimestamp: Long?,
-    val averageInferenceTimeFromFrames: Float?
+    val averageInferenceTimeFromFrames: Float?,
+    val successfulFrames: Int,
+    val failedFrames: Int?,
+    val cancelledFrames: Int?,
+    val recoveryState: String = "COMPLETE"
 )
 
 class AcquisitionImporter {
@@ -37,36 +41,32 @@ class AcquisitionImporter {
                     .readText()
 
                 val framesEntry = zip.getEntry("frames.jsonl")
-                val frameLines = framesEntry
-                    ?.let {
-                        zip.getInputStream(it)
-                            .bufferedReader()
-                            .readLines()
-                            .filter { line -> line.isNotBlank() }
-                    }
-                    ?: emptyList()
-
-                val frameJsonObjects = frameLines.mapNotNull { line ->
-                    try {
-                        JSONObject(line)
-                    } catch (e: Exception) {
-                        null
+                var frameCount = 0
+                var successfulFrames = 0
+                var firstFrameTimestamp: Long? = null
+                var lastFrameTimestamp: Long? = null
+                var latencySum = 0.0
+                var latencyCount = 0
+                if (framesEntry != null) {
+                    zip.getInputStream(framesEntry).bufferedReader().useLines { lines ->
+                        lines.filter { it.isNotBlank() }.forEach { line ->
+                            val frame = try { JSONObject(line) } catch (_: Exception) { null }
+                            if (frame != null) {
+                                frameCount++
+                                val timestamp = frame.optLongOrNull("timestampGeneration")
+                                if (firstFrameTimestamp == null) firstFrameTimestamp = timestamp
+                                lastFrameTimestamp = timestamp
+                                if (frame.optString("outcome", "SUCCESS") == "SUCCESS") successfulFrames++
+                                frame.optFloatOrNull("inferenceTime")?.let { latency ->
+                                    latencySum += latency
+                                    latencyCount++
+                                }
+                            }
+                        }
                     }
                 }
-
-                val frameCount = frameJsonObjects.size
-
-                val firstFrameTimestamp = frameJsonObjects
-                    .firstOrNull()
-                    ?.optLongOrNull("timestampGeneration")
-
-                val lastFrameTimestamp = frameJsonObjects
-                    .lastOrNull()
-                    ?.optLongOrNull("timestampGeneration")
-
-                val averageInferenceTimeFromFrames = frameJsonObjects
-                    .mapNotNull { it.optFloatOrNull("inferenceTime") }
-                    .averageOrNull()
+                val averageInferenceTimeFromFrames =
+                    if (latencyCount == 0) null else (latencySum / latencyCount).toFloat()
 
                 val metadata = JSONObject(metadataText)
                 val summary = JSONObject(summaryText)
@@ -78,7 +78,11 @@ class AcquisitionImporter {
                     deviceName = metadata.getString("deviceName"),
                     startTime = metadata.getLong("startTime"),
                     finishTime = if (metadata.isNull("finishTime")) null else metadata.getLong("finishTime"),
-                    model = config.getString("cvModel"),
+                    model = if (config.optString("offloadingStrategy") == "ALWAYS_OFFLOAD") {
+                        config.optString("remoteModelId").takeIf { it.isNotBlank() && it != "null" }
+                            ?: config.optString("cvModel", "Unknown remote model")
+                    } else config.optString("localModel").takeIf { it.isNotBlank() && it != "null" }
+                        ?: config.optString("cvModel", "Unknown local model"),
                     strategy = config.getString("offloadingStrategy"),
                     runtime = config.getString("runtime"),
                     averageCpu = summary.optFloatOrNull("averageCpu"),
@@ -88,7 +92,11 @@ class AcquisitionImporter {
                     frameCount = frameCount,
                     firstFrameTimestamp = firstFrameTimestamp,
                     lastFrameTimestamp = lastFrameTimestamp,
-                    averageInferenceTimeFromFrames = averageInferenceTimeFromFrames
+                    averageInferenceTimeFromFrames = averageInferenceTimeFromFrames,
+                    successfulFrames = successfulFrames,
+                    failedFrames = if (metadata.optInt("schemaVersion") >= 2) summary.getInt("failedFrames") else null,
+                    cancelledFrames = if (metadata.optInt("schemaVersion") >= 2) summary.getInt("cancelledFrames") else null,
+                    recoveryState = metadata.optString("recoveryState", "COMPLETE")
                 )
             }
         } catch (e: Exception) {
@@ -104,8 +112,4 @@ class AcquisitionImporter {
         return if (isNull(name)) null else optLong(name)
     }
 
-    private fun List<Float>.averageOrNull(): Float? {
-        if (isEmpty()) return null
-        return average().toFloat()
-    }
 }

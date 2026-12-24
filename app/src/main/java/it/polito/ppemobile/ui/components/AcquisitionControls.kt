@@ -18,9 +18,11 @@ fun AcquisitionControls(
     acquisitionState: AcquisitionState,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
+    exportInProgress: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val startButtonText = when (acquisitionState) {
+        AcquisitionState.COUNTDOWN -> "Preparing"
         AcquisitionState.RUNNING -> "Running"
         else -> "Start"
     }
@@ -34,7 +36,7 @@ fun AcquisitionControls(
     ) {
         Button(
             onClick = onStartClick,
-            enabled = acquisitionState != AcquisitionState.RUNNING,
+            enabled = !exportInProgress && acquisitionState != AcquisitionState.RUNNING && acquisitionState != AcquisitionState.COUNTDOWN,
             modifier = Modifier.weight(1f)
         ) {
             Text(startButtonText)
@@ -42,7 +44,7 @@ fun AcquisitionControls(
 
         OutlinedButton(
             onClick = onStopClick,
-            enabled = acquisitionState == AcquisitionState.RUNNING,
+            enabled = acquisitionState == AcquisitionState.RUNNING || acquisitionState == AcquisitionState.COUNTDOWN,
             modifier = Modifier.weight(1f)
         ) {
             Text("Stop")

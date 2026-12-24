@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "model_id": "yolo26n_640_w8a32_dynamic",
+  "status": "EXPERIMENTAL_NOT_PROMOTED",
+  "quantization": "W8A32 dynamic PTQ",
+  "artifact_sha256": "e2e2680dda90940135244afa76d946b39510d96efc3241d7860ef66380483b67",
+  "source_checkpoint_sha256": "bb72e4f702a68b4802507df7614d59fd7542a53aa74cb1e38ba2d2b2547171c6",
+  "input_shape": [1, 3, 640, 640],
+  "output_shape": [1, 9, 8400],
+  "input_dtype": "float32",
+  "output_dtype": "float32",
+  "test_images": 1107,
+  "test_map50_95": 0.4601294791669639
+}

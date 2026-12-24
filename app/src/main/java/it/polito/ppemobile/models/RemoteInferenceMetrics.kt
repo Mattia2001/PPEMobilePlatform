@@ -4,6 +4,7 @@ data class RemoteInferenceMetrics(
     val apiVersion: String,
     val modelId: String,
     val modelVersion: String,
+    val modelSha256: String,
     val device: String,
     val inputSize: Int,
     val encodedBytes: Long,

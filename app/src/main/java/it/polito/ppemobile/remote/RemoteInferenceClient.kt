@@ -7,9 +7,13 @@ import androidx.camera.core.ImageProxy
 import it.polito.ppemobile.models.BoundingBox
 import it.polito.ppemobile.models.DetectionResult
 import it.polito.ppemobile.models.InferenceDiagnostics
+import it.polito.ppemobile.models.PostNmsDetection
+import it.polito.ppemobile.domain.QualityFeatureExtractor
 import it.polito.ppemobile.models.PPEDetection
 import it.polito.ppemobile.models.PersonDetection
 import it.polito.ppemobile.models.RemoteInferenceMetrics
+import it.polito.ppemobile.models.TimingMark
+import it.polito.ppemobile.domain.FrameTimingRecorder
 import it.polito.ppemobile.models.enums.PPEType
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -28,6 +32,7 @@ data class RemoteServerStatus(
     val apiVersion: String,
     val modelId: String,
     val modelVersion: String,
+    val modelSha256: String?,
     val runtime: String,
     val device: String,
     val inputSize: Int,
@@ -43,6 +48,14 @@ data class RemoteInferenceResult(
     val metrics: RemoteInferenceMetrics
 )
 
+class RemoteRequestException(
+    val stage: String,
+    val code: String,
+    val httpStatus: Int? = null,
+    message: String,
+    cause: Throwable? = null
+) : Exception(message, cause)
+
 class RemoteInferenceClient(
     private val baseUrl: String,
     private val connectTimeoutMs: Int = 2_500,
@@ -53,18 +66,13 @@ class RemoteInferenceClient(
         val rawBitmap = imageProxy.toBitmap()
         val orientedBitmap = rotateBitmap(rawBitmap, imageProxy.imageInfo.rotationDegrees)
         if (orientedBitmap !== rawBitmap) rawBitmap.recycle()
-        val output = ByteArrayOutputStream()
         try {
-            check(orientedBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(1, 100), output)) {
-                "Unable to encode camera frame as JPEG"
-            }
             return EncodedRemoteFrame(
-                bytes = output.toByteArray(),
+                bytes = compressBitmapJpeg(orientedBitmap, jpegQuality),
                 encodeMs = elapsedMs(started)
             )
         } finally {
             orientedBitmap.recycle()
-            output.close()
         }
     }
 
@@ -83,6 +91,7 @@ class RemoteInferenceClient(
             apiVersion = body.getString("apiVersion"),
             modelId = model.getString("modelId"),
             modelVersion = model.getString("modelVersion"),
+            modelSha256 = model.optString("modelSha256").takeIf { it.matches(Regex("[a-fA-F0-9]{64}")) },
             runtime = model.getString("runtime"),
             device = model.getString("device"),
             inputSize = model.getInt("inputSize"),
@@ -100,7 +109,10 @@ class RemoteInferenceClient(
         sequenceNumber: Int,
         captureTimestampMs: Long,
         modelId: String,
-        selectedClasses: List<String>
+        expectedModelVersion: String,
+        expectedModelSha256: String,
+        selectedClasses: List<String>,
+        timing: FrameTimingRecorder? = null
     ): RemoteInferenceResult {
         val boundary = "PPE-${UUID.randomUUID()}"
         val metadata = JSONObject().apply {
@@ -125,25 +137,53 @@ class RemoteInferenceClient(
             text("\r\n--$boundary--\r\n")
             output.toByteArray()
         }
+        timing?.mark(TimingMark.REQUEST_BUILD_END)
 
         val started = SystemClock.elapsedRealtimeNanos()
+        timing?.mark(TimingMark.HTTP_START, started)
         val connection = openConnection("/v1/inference").apply {
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             setFixedLengthStreamingMode(requestBody.size)
         }
-        connection.outputStream.use { it.write(requestBody) }
-        val (statusCode, responseBytes) = execute(connection)
-        val roundTripMs = elapsedMs(started)
-        check(statusCode in 200..299) { apiError(statusCode, responseBytes) }
-        return parseInference(
-            body = JSONObject(responseBytes.toString(Charsets.UTF_8)),
-            encodedFrame = encodedFrame,
-            encodedBytes = encodedFrame.bytes.size.toLong(),
-            responseBytes = responseBytes.size.toLong(),
-            roundTripMs = roundTripMs
-        )
+        var stage = "UPLOAD"
+        try {
+            connection.outputStream.use { it.write(requestBody) }
+            timing?.mark(TimingMark.UPLOAD_END)
+            stage = "RESPONSE"
+            val (statusCode, responseBytes) = execute(connection)
+            timing?.mark(TimingMark.RESPONSE_BODY_END)
+            val roundTripMs = elapsedMs(started)
+            if (statusCode !in 200..299) {
+                val code = runCatching { JSONObject(responseBytes.toString(Charsets.UTF_8))
+                    .getJSONObject("error").getString("code") }.getOrNull() ?: "HTTP_ERROR"
+                throw RemoteRequestException(stage, code, statusCode, apiError(statusCode, responseBytes))
+            }
+            stage = "RESPONSE_VALIDATION"
+            val body = JSONObject(responseBytes.toString(Charsets.UTF_8))
+            if (body.optString("apiVersion") != API_VERSION || body.optString("frameId") != frameId) {
+                throw RemoteRequestException(stage, "RESPONSE_IDENTITY_MISMATCH", message = "Unexpected API version or frame ID")
+            }
+            val parsed = parseInference(
+                body = body,
+                encodedFrame = encodedFrame,
+                encodedBytes = encodedFrame.bytes.size.toLong(),
+                responseBytes = responseBytes.size.toLong(),
+                roundTripMs = roundTripMs,
+                expectedModelId = modelId,
+                expectedModelVersion = expectedModelVersion,
+                expectedModelSha256 = expectedModelSha256
+            )
+            timing?.mark(TimingMark.RESPONSE_PARSE_END)
+            return parsed
+        } catch (exception: Exception) {
+            if (exception is RemoteRequestException) throw exception
+            throw RemoteRequestException(stage, if (stage == "RESPONSE_VALIDATION") "INVALID_RESPONSE" else "NETWORK_ERROR",
+                message = exception.message ?: exception.javaClass.simpleName, cause = exception)
+        } finally {
+            connection.disconnect()
+        }
     }
 
     private fun parseInference(
@@ -151,7 +191,10 @@ class RemoteInferenceClient(
         encodedFrame: EncodedRemoteFrame,
         encodedBytes: Long,
         responseBytes: Long,
-        roundTripMs: Float
+        roundTripMs: Float,
+        expectedModelId: String,
+        expectedModelVersion: String,
+        expectedModelSha256: String
     ): RemoteInferenceResult {
         val detections = body.getJSONArray("detections")
         val personById = linkedMapOf<String, MutablePerson>()
@@ -185,6 +228,34 @@ class RemoteInferenceClient(
         val image = body.getJSONObject("image")
         val timing = body.getJSONObject("timing")
         val model = body.getJSONObject("model")
+        val actualHash = model.optString("modelSha256")
+        if (!(model.getString("modelId") == expectedModelId &&
+            model.getString("modelVersion") == expectedModelVersion &&
+            actualHash.equals(expectedModelSha256, ignoreCase = true))) {
+            throw RemoteRequestException("RESPONSE_VALIDATION", "MODEL_IDENTITY_MISMATCH",
+                message = "Remote model identity changed during acquisition; response rejected")
+        }
+        val frameWidth = image.getInt("width")
+        val frameHeight = image.getInt("height")
+        val geometry = QualityFeatureExtractor.squareGeometry(frameWidth, frameHeight,
+            model.getInt("inputSize"), "REMOTE_DERIVED_SQUARE")
+        val allDetections = body.optJSONArray("allDetections")
+        val rawDetections = allDetections?.let { array ->
+            (0 until array.length()).map { index ->
+                val item = array.getJSONObject(index)
+                val box = item.getJSONObject("boxNormalized").toBoundingBox()
+                PostNmsDetection(
+                    detectionId = item.getString("detectionId"),
+                    className = item.getString("className"),
+                    confidence = item.getDouble("confidence").toFloat(),
+                    boxNormalized = box,
+                    boxModelPixels = QualityFeatureExtractor.modelBox(box, frameWidth, frameHeight, geometry),
+                    associatedPersonId = if (item.isNull("associatedPersonId")) null
+                        else item.getString("associatedPersonId")
+                )
+            }
+        }
+        val postprocess = body.optJSONObject("postprocess")
         val totalServerMs = timing.getDouble("totalServerMs").toFloat()
         return RemoteInferenceResult(
             detectionResult = DetectionResult(
@@ -196,18 +267,27 @@ class RemoteInferenceClient(
                         globalConfidence = person.confidence
                     )
                 },
-                frameWidth = image.getInt("width"),
-                frameHeight = image.getInt("height"),
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
                 inferenceDiagnostics = InferenceDiagnostics(
                     maxConfidenceByClass = maxConfidence,
-                    candidatesAboveThreshold = detections.length(),
-                    detectionsAfterNms = detections.length()
-                )
+                    candidatesAboveThreshold = null,
+                    detectionsAfterNms = detections.length(),
+                    confidenceThreshold = postprocess?.getDouble("confidenceThreshold")?.toFloat(),
+                    iouThreshold = postprocess?.getDouble("iouThreshold")?.toFloat(),
+                    maxDetections = postprocess?.getInt("maxDetections"),
+                    outputLimitReached = postprocess?.getBoolean("outputLimitReached")
+                ),
+                postNmsDetections = rawDetections,
+                postNmsComplete = rawDetections != null && postprocess != null &&
+                    postprocess.has("outputLimitReached") && !postprocess.optBoolean("outputLimitReached"),
+                modelInputGeometry = geometry
             ),
             metrics = RemoteInferenceMetrics(
                 apiVersion = body.getString("apiVersion"),
                 modelId = model.getString("modelId"),
                 modelVersion = model.getString("modelVersion"),
+                modelSha256 = actualHash,
                 device = model.getString("device"),
                 inputSize = model.getInt("inputSize"),
                 encodedBytes = encodedBytes,
@@ -286,4 +366,12 @@ class RemoteInferenceClient(
         const val API_VERSION = "1.0"
         const val YOLO26N_640_MODEL_ID = "yolo26n-ppe-v2-640"
     }
+}
+
+/** The same Android JPEG encoder is used by acquisition and the color golden-image test. */
+internal fun compressBitmapJpeg(bitmap: Bitmap, quality: Int): ByteArray = ByteArrayOutputStream().use { output ->
+    check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), output)) {
+        "Unable to encode camera frame as JPEG"
+    }
+    output.toByteArray()
 }

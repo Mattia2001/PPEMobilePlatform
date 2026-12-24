@@ -155,7 +155,7 @@ class SystemStatusViewModel(application: Application) : AndroidViewModel(applica
         var execution: it.polito.ppemobile.models.LocalExecutionInfo? = null
         val failure = runCatching {
             FrameProcessor(appContext).use { processor ->
-                processor.selectModel(configuration.cvModel, configuration.localAcceleration)
+                processor.selectModel(configuration.cvModel, configuration.localAcceleration, configuration.localQuantization)
                 processor.warmUp(configuration.cvModel)
                 execution = processor.executionInfo()
             }
@@ -166,7 +166,6 @@ class SystemStatusViewModel(application: Application) : AndroidViewModel(applica
             value = if (failure == null) "Ready" else "Error",
             detail = if (failure == null) {
                 "${configuration.cvModel.name} · ${execution?.configuredBackend} configured · warm-up passed" +
-                    (if (execution?.acceleratorPlacementVerified == false) " · operator placement unverified" else "") +
                     (execution?.fallbackReason?.let { " · $it" } ?: "")
             } else {
                 failure.message ?: failure.javaClass.simpleName

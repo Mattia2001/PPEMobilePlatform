@@ -3,9 +3,15 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// Keep the production default stable while allowing an explicitly version-matched
-// LiteRT/MediaTek diagnostic build (for example -PppeLiteRtVersion=2.1.0rc1).
-val ppeLiteRtVersion = providers.gradleProperty("ppeLiteRtVersion").orElse("2.1.5")
+// Debug and diagnostic22 both use the same version-matched LiteRT/MediaTek 2.2.0 stack.
+// The previous 2.1.5 debug libraries are retained under diagnostics for recovery.
+val ppeLiteRtVersion = providers.gradleProperty("ppeLiteRtVersion").orElse("2.2.0")
+val ppeDiagnostic22 = providers.gradleProperty("ppeDiagnostic22").map(String::toBoolean).orElse(false)
+if (ppeDiagnostic22.get()) {
+    require(ppeLiteRtVersion.get() == "2.2.0") {
+        "The MediaTek diagnostic22 build requires LiteRT runtime 2.2.0"
+    }
+}
 
 android {
     namespace = "it.polito.ppemobile"
@@ -21,11 +27,24 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        resValue("string", "ppe_litert_version", ppeLiteRtVersion.get())
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    if (ppeDiagnostic22.get()) {
+        testBuildType = "diagnostic22"
+    }
     buildTypes {
+        if (ppeDiagnostic22.get()) {
+            create("diagnostic22") {
+                initWith(getByName("debug"))
+                applicationIdSuffix = ".diagnostic22"
+                versionNameSuffix = "-diagnostic22"
+                isDebuggable = true
+                matchingFallbacks += listOf("debug")
+            }
+        }
         release {
             optimization {
                 enable = false
@@ -38,6 +57,7 @@ android {
     }
     buildFeatures {
         compose = true
+        resValues = true
     }
     androidResources {
         noCompress += "tflite"
@@ -66,6 +86,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("com.google.ai.edge.litert:litert:${ppeLiteRtVersion.get()}")
+    implementation("org.opencv:opencv:4.12.0")
     if (ppeLiteRtVersion.get().contains("rc")) {
         // The 2.1.0 RC CompiledModel artifact did not yet bundle the legacy
         // Interpreter API used by the application's explicit CPU fallback.

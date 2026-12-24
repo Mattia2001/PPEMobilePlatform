@@ -1,0 +1,11 @@
+{
+  "model_id": "yolo26n_960_w8a32_per_tensor",
+  "quantization": "W8A32 dynamic PTQ, per-tensor INT8 weights",
+  "supported_accelerators": ["GPU", "NPU"],
+  "cpu_fallback_allowed": false,
+  "artifact_sha256": "43ae5f2f4a3b503bf375691bfd0aaa2843e97af002b9cd23802bceab7cf5cabd",
+  "source_checkpoint_sha256": "1d2aa9e26452c7413c279a018f050ef291f42b8d67dd60defc48161dc9a8b540",
+  "input_shape": [1, 3, 960, 960],
+  "output_shape": [1, 9, 18900],
+  "quality_status": "59-image Motorola GPU/NPU screen passed; full mAP pending; CPU output invalid"
+}

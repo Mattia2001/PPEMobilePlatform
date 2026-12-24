@@ -45,7 +45,7 @@ fun ModelMetricsDialog(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "FP32 LiteRT/TFLite - input ${definition.inputSize} x ${definition.inputSize}",
+                    text = "${definition.precisionLabel} LiteRT/TFLite - input ${definition.inputSize} x ${definition.inputSize}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -57,6 +57,13 @@ fun ModelMetricsDialog(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
+                if (!definition.evaluationAvailable) {
+                    Text(
+                        text = "Held-out mAP for this exact artifact is pending. The 59-image device screen checks detections and placement, but is not an mAP evaluation. SHA-256: ${definition.artifactSha256}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
                 Text(
                     text = evaluation.testSetLabel,
                     style = MaterialTheme.typography.bodySmall,
@@ -90,6 +97,7 @@ fun ModelMetricsDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 12.dp)
                 )
+                }
             }
         },
         confirmButton = {

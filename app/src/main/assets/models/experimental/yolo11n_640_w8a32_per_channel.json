@@ -1,0 +1,11 @@
+{
+  "model_id": "yolo11n_640_w8a32_per_channel",
+  "quantization": "W8A32 dynamic PTQ, per-channel INT8 weights",
+  "supported_accelerator": "CPU",
+  "artifact_sha256": "e1dd97d862bd2308621b55beb744aeaeba9d80239b2b61ba710ae7c087a92c18",
+  "source_checkpoint_sha256": "c4bf2e082a0d5db17e87cca9f2529ffe5902fa81c24af46d755859d254acaaa0",
+  "input_shape": [1, 3, 640, 640],
+  "output_shape": [1, 9, 8400],
+  "full_test_status": "PASS; 1107-image frozen test on LiteRT CPU",
+  "map50_95": 0.4534087458778988
+}
